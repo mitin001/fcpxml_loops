@@ -11,6 +11,8 @@ How repeats are read from the main timeline (the spine):
 
 Writes OUTDIR/loops/<source-time>_<kind>.mp4 and OUTDIR/index.html, where
 <source-time> is where the loop's first frame sits in its media file (seconds).
+Loops made of several clips list every clip's source time, in timeline order:
+<time1>_<time2>_..._<kind>.mp4.
 OUTDIR defaults to the current directory.
 
 Media lookup: each asset's absolute path from the FCPXML is tried first;
@@ -106,7 +108,7 @@ def find_loops(items):
                     and blk[half + j]["effects"] == blk[half - 1 - j]["effects"]
                     for j in range(half))
                 kind = "boomerang" if boomerang else ("loop" if k == 1 else "sequence")
-                loops.append(dict(offset=items[i]["offset"], src=items[i]["src"], kind=kind,
+                loops.append(dict(offset=items[i]["offset"], kind=kind,
                                   parts=blk[:half] if boomerang else blk))
                 i += k * reps
                 break
@@ -221,7 +223,8 @@ def main():
         tmp, cache = Path(t), {}
         used = set()
         for l in loops:
-            base = f"{float(l['src']):07.2f}_{l['kind']}"
+            srcs = [float(p["src"]) for p in l["parts"]]
+            base = "_".join(f"{t:07.2f}" for t in srcs) + f"_{l['kind']}"
             name, n = f"{base}.mp4", 2
             while name in used:  # same source frames reused for another loop
                 name, n = f"{base}_{n}.mp4", n + 1
@@ -234,7 +237,7 @@ def main():
             print(f"  {name}: {frames} frames, {size / 1024:.0f} KB")
             figures.append(FIGURE.format(
                 src=html.escape(f"loops/{name}"), w=a["w"] // 2 or 352, h=a["h"] // 2 or 264,
-                time=f"{float(l['src']):.2f}", kind=l["kind"], frames=frames,
+                time=", ".join(f"{t:.2f}" for t in srcs), kind=l["kind"], frames=frames,
                 size=f"{size / 1024:.0f} KB"))
     page = PAGE.format(title=html.escape(args.fcpxml.name), figures="\n".join(figures))
     (args.out / "index.html").write_text(page)
