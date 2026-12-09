@@ -41,9 +41,11 @@ def rt(s):
     return Fraction(s[:-1]) if s else Fraction(0)
 
 
-# Rec. 709 transfer (also Rec. 601), on 0..1 values, as ffmpeg expressions.
-TO_LINEAR = "if(lt({0},0.081),{0}/4.5,pow(({0}+0.099)/1.099,1/0.45))"
-FROM_LINEAR = "if(lt({0},0.018),4.5*{0},1.099*pow({0},0.45)-0.099)"
+# Negative with "Linear Invert" on: out = (1 - in) ** NEGATIVE_GAMMA, on 0..1 RGB.
+# Fitted against footage that exists both as a negative and as a positive in
+# 005-...mp4 (source 2134.20 vs 2277.84): a plain invert comes out ~20 levels
+# too bright in the shadows; this gamma matches within ~7 levels RMS.
+NEGATIVE_GAMMA = 1.33
 
 
 def video_filter(f, effects):
@@ -53,9 +55,8 @@ def video_filter(f, effects):
     if eff.get("uid", "").endswith("/Negative.moef"):
         if params.get("Linear Invert", "0") in ("0", None):
             return "negate"
-        # invert in linear light, then back to Rec. 709 gamma
-        inv = FROM_LINEAR.format("(1-" + TO_LINEAR.format("val/255") + ")")
-        return "lutrgb=" + ":".join(f"{c}='255*{inv}'" for c in "rgb")
+        inv = f"255*pow(max(0,1-val/255),{NEGATIVE_GAMMA})"
+        return "lutrgb=" + ":".join(f"{c}='{inv}'" for c in "rgb")
     return None
 
 
