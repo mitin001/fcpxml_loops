@@ -9,7 +9,8 @@ How repeats are read from the main timeline (the spine):
   A rev(A) A rev(A)  -> boomerang: A forward, then backward, without
                     repeating the frames at each turnaround
 
-Writes OUTDIR/loops/<timeline-time>_<kind>.mp4 and OUTDIR/index.html.
+Writes OUTDIR/loops/<source-time>_<kind>.mp4 and OUTDIR/index.html, where
+<source-time> is where the loop's first frame sits in its media file (seconds).
 OUTDIR defaults to the current directory.
 
 Media lookup: each asset's absolute path from the FCPXML is tried first;
@@ -82,7 +83,7 @@ def parse(fcpxml):
         items.append(dict(
             key=(c.get("ref"), round((st - a["start"]) / fd), round(du / fd), rev, effects),
             ref=c.get("ref"), first=round((st - a["start"]) / fd), n=round(du / fd),
-            rev=rev, effects=effects, offset=rt(c.get("offset"))))
+            rev=rev, effects=effects, offset=rt(c.get("offset")), src=st - a["start"]))
     return assets, items
 
 
@@ -105,7 +106,7 @@ def find_loops(items):
                     and blk[half + j]["effects"] == blk[half - 1 - j]["effects"]
                     for j in range(half))
                 kind = "boomerang" if boomerang else ("loop" if k == 1 else "sequence")
-                loops.append(dict(offset=items[i]["offset"], kind=kind,
+                loops.append(dict(offset=items[i]["offset"], src=items[i]["src"], kind=kind,
                                   parts=blk[:half] if boomerang else blk))
                 i += k * reps
                 break
@@ -218,8 +219,13 @@ def main():
     figures = []
     with tempfile.TemporaryDirectory() as t:
         tmp, cache = Path(t), {}
+        used = set()
         for l in loops:
-            name = f"{float(l['offset']):07.2f}_{l['kind']}.mp4"
+            base = f"{float(l['src']):07.2f}_{l['kind']}"
+            name, n = f"{base}.mp4", 2
+            while name in used:  # same source frames reused for another loop
+                name, n = f"{base}_{n}.mp4", n + 1
+            used.add(name)
             if any(p["effects"] for p in l["parts"]):
                 print(f"  warning: {name} has effects/crop in the timeline; they are not applied")
             frames = render(l, assets, tmp, cache, outdir / name)
@@ -228,7 +234,7 @@ def main():
             print(f"  {name}: {frames} frames, {size / 1024:.0f} KB")
             figures.append(FIGURE.format(
                 src=html.escape(f"loops/{name}"), w=a["w"] // 2 or 352, h=a["h"] // 2 or 264,
-                time=f"{float(l['offset']):.2f}", kind=l["kind"], frames=frames,
+                time=f"{float(l['src']):.2f}", kind=l["kind"], frames=frames,
                 size=f"{size / 1024:.0f} KB"))
     page = PAGE.format(title=html.escape(args.fcpxml.name), figures="\n".join(figures))
     (args.out / "index.html").write_text(page)
