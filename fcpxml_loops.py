@@ -41,6 +41,24 @@ def rt(s):
     return Fraction(s[:-1]) if s else Fraction(0)
 
 
+# Rec. 709 transfer (also Rec. 601), on 0..1 values, as ffmpeg expressions.
+TO_LINEAR = "if(lt({0},0.081),{0}/4.5,pow(({0}+0.099)/1.099,1/0.45))"
+FROM_LINEAR = "if(lt({0},0.018),4.5*{0},1.099*pow({0},0.45)-0.099)"
+
+
+def video_filter(f, effects):
+    """<filter-video> -> ffmpeg filter string, or None if it isn't supported."""
+    eff = effects.get(f.get("ref"), {})
+    params = {p.get("name"): p.get("value") for p in f.findall("param")}
+    if eff.get("uid", "").endswith("/Negative.moef"):
+        if params.get("Linear Invert", "0") in ("0", None):
+            return "negate"
+        # invert in linear light, then back to Rec. 709 gamma
+        inv = FROM_LINEAR.format("(1-" + TO_LINEAR.format("val/255") + ")")
+        return "lutrgb=" + ":".join(f"{c}='255*{inv}'" for c in "rgb")
+    return None
+
+
 def find_media(src_url, fcpxml):
     p = Path(unquote(urlparse(src_url).path))
     for cand in (p, Path.cwd() / p.name, fcpxml.parent / p.name):
@@ -52,6 +70,7 @@ def find_media(src_url, fcpxml):
 def parse(fcpxml):
     root = ET.parse(fcpxml).getroot()
     formats = {f.get("id"): f for f in root.iter("format")}
+    effect_defs = {e.get("id"): dict(e.attrib) for e in root.iter("effect")}
     assets = {}
     for a in root.iter("asset"):
         rep = a.find("media-rep")
@@ -88,7 +107,16 @@ def parse(fcpxml):
         fd = a["fd"] or Fraction(1, 25)
         effects = tuple(ET.tostring(k, encoding="unicode") for k in c
                         if k.tag.startswith(("filter-", "adjust-")))
-        items.append(dict(
+        fx, unsupported = [], []
+        for k in c:
+            if not k.tag.startswith(("filter-", "adjust-")) or k.get("enabled") == "0":
+                continue
+            vf = video_filter(k, effect_defs) if k.tag == "filter-video" else None
+            if vf:
+                fx.append(vf)
+            else:
+                unsupported.append(k.get("name") or k.tag)
+        items.append(dict(fx=tuple(fx), unsupported=unsupported,
             key=(c.get("ref"), round((st - a["start"]) / fd), round(du / fd), rev, effects),
             ref=c.get("ref"), first=round((st - a["start"]) / fd), n=round(du / fd),
             rev=rev, effects=effects, offset=rt(c.get("offset")), src=st - a["start"]))
@@ -123,15 +151,16 @@ def find_loops(items):
     return loops
 
 
-def extract(asset, first, n, dest):
-    """Dump source frames [first, first+n) (in fps units of pts) as PNGs."""
+def extract(asset, first, n, dest, fx=()):
+    """Dump source frames [first, first+n) (in fps units of pts) as PNGs,
+    with ffmpeg filters fx applied."""
     fd = asset["fd"] or Fraction(1, 25)
     s = float(first * fd - fd / 2)
     e = float((first + n) * fd - fd / 2)
     dest.mkdir(parents=True)
     subprocess.run(["ffmpeg", "-v", "error", "-ss", f"{max(0.0, s - 2):.3f}", "-copyts",
                     "-i", str(asset["path"]), "-an",
-                    "-vf", f"select='gte(t,{s:.5f})*lt(t,{e:.5f})'",
+                    "-vf", ",".join([f"select='gte(t,{s:.5f})*lt(t,{e:.5f})'", *fx]),
                     "-fps_mode", "passthrough", str(dest / "%05d.png")], check=True)
     frames = sorted(dest.glob("*.png"))
     if len(frames) != n:
@@ -146,7 +175,8 @@ def recipe(loop, assets):
     """Everything that determines a loop's output frames."""
     return dict(v=RENDER_VERSION, kind=loop["kind"], parts=[
         dict(media=assets[p["ref"]]["name"] or assets[p["ref"]]["src"],
-             first=p["first"], n=p["n"], rev=p["rev"]) for p in loop["parts"]])
+             first=p["first"], n=p["n"], rev=p["rev"], **({"fx": list(p["fx"])} if p["fx"] else {}))
+        for p in loop["parts"]])
 
 
 def frame_count(loop):
@@ -167,9 +197,10 @@ def mp4_frames(path):
 def render(loop, assets, tmp, cache, out_mp4):
     seq = []
     for p in loop["parts"]:
-        k = (p["ref"], p["first"], p["n"])
+        k = (p["ref"], p["first"], p["n"], p["fx"])
         if k not in cache:
-            cache[k] = extract(assets[p["ref"]], p["first"], p["n"], tmp / f"seg{len(cache)}")
+            cache[k] = extract(assets[p["ref"]], p["first"], p["n"], tmp / f"seg{len(cache)}",
+                               p["fx"])
         seq += cache[k][::-1] if p["rev"] else cache[k]
     if loop["kind"] == "boomerang":
         seq = seq + seq[-2:0:-1]  # back again, skipping both turnaround frames
@@ -282,8 +313,9 @@ def main():
                 rendered += 1
                 print(f"  {name}: {why}, would render")
             else:
-                if any(p["effects"] for p in l["parts"]):
-                    print(f"  warning: {name} has effects/crop in the timeline; they are not applied")
+                skipped = sorted({u for p in l["parts"] for u in p["unsupported"]})
+                if skipped:
+                    print(f"  warning: {name}: not applied: {', '.join(skipped)}")
                 frames = render(l, assets, tmp, cache, out)
                 rendered += 1
                 print(f"  {name}: {why}, {frames} frames, {out.stat().st_size / 1024:.0f} KB")
