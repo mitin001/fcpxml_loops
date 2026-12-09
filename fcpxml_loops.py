@@ -15,6 +15,12 @@ Loops made of several clips list every clip's source time, in timeline order:
 <time1>_<time2>_..._<kind>.mp4.
 OUTDIR defaults to the current directory.
 
+Re-running only renders loops that are new or changed: each loop's recipe
+(clips, frame ranges, direction, kind) is saved in OUTDIR/loops/.manifest.json
+and an existing file with the same recipe is kept. Files from before the
+manifest existed are kept if their frame count matches. --force re-renders
+everything; -n/--dry-run only reports what would be rendered.
+
 Media lookup: each asset's absolute path from the FCPXML is tried first;
 if it doesn't exist, a file with the same name in the current directory,
 then next to the FCPXML, is used.
@@ -23,7 +29,7 @@ Timing: an FCPXML source time t is the frame whose stream pts == t - asset
 start. (Some files' first frame has pts 0.08s, so "frame t*fps" would be
 2 frames late.)
 """
-import argparse, html, os, shutil, subprocess, sys, tempfile
+import argparse, html, json, os, shutil, subprocess, sys, tempfile
 import xml.etree.ElementTree as ET
 from fractions import Fraction
 from pathlib import Path
@@ -133,6 +139,31 @@ def extract(asset, first, n, dest):
     return frames
 
 
+RENDER_VERSION = 1  # bump when encoding settings change, to re-render everything
+
+
+def recipe(loop, assets):
+    """Everything that determines a loop's output frames."""
+    return dict(v=RENDER_VERSION, kind=loop["kind"], parts=[
+        dict(media=assets[p["ref"]]["name"] or assets[p["ref"]]["src"],
+             first=p["first"], n=p["n"], rev=p["rev"]) for p in loop["parts"]])
+
+
+def frame_count(loop):
+    n = sum(p["n"] for p in loop["parts"])
+    return 2 * n - 2 if loop["kind"] == "boomerang" else n
+
+
+def mp4_frames(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_packets",
+                        "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
+                       capture_output=True, text=True)
+    try:
+        return int(r.stdout.strip())
+    except ValueError:
+        return None
+
+
 def render(loop, assets, tmp, cache, out_mp4):
     seq = []
     for p in loop["parts"]:
@@ -198,8 +229,12 @@ def main():
     ap.add_argument("fcpxml", type=Path)
     ap.add_argument("-o", "--out", type=Path, default=Path.cwd(),
                     help="output directory (default: current directory)")
+    ap.add_argument("-f", "--force", action="store_true",
+                    help="re-render every loop, even unchanged ones")
+    ap.add_argument("-n", "--dry-run", action="store_true",
+                    help="only report which loops would be rendered or kept")
     args = ap.parse_args()
-    for tool in ("ffmpeg",):
+    for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             sys.exit(f"{tool} not found on PATH")
 
@@ -218,27 +253,56 @@ def main():
 
     outdir = args.out / "loops"
     outdir.mkdir(parents=True, exist_ok=True)
-    figures = []
+    manifest_path = outdir / ".manifest.json"
+    try:
+        old = json.loads(manifest_path.read_text())
+    except (FileNotFoundError, ValueError):
+        old = {}
+    manifest, figures, rendered, kept = {}, [], 0, 0
     with tempfile.TemporaryDirectory() as t:
         tmp, cache = Path(t), {}
-        used = set()
         for l in loops:
             srcs = [float(p["src"]) for p in l["parts"]]
             base = "_".join(f"{t:07.2f}" for t in srcs) + f"_{l['kind']}"
             name, n = f"{base}.mp4", 2
-            while name in used:  # same source frames reused for another loop
+            while name in manifest:  # same source frames reused for another loop
                 name, n = f"{base}_{n}.mp4", n + 1
-            used.add(name)
-            if any(p["effects"] for p in l["parts"]):
-                print(f"  warning: {name} has effects/crop in the timeline; they are not applied")
-            frames = render(l, assets, tmp, cache, outdir / name)
+            rec, out = recipe(l, assets), outdir / name
+            frames = frame_count(l)
+            if args.force or not out.is_file():
+                why = "new"
+            elif name in old:
+                why = None if old[name].get("recipe") == rec else "changed"
+            else:  # rendered before the manifest existed: trust a matching length
+                why = None if mp4_frames(out) == frames else "changed"
+            if why is None:
+                kept += 1
+                print(f"  {name}: unchanged, kept")
+            elif args.dry_run:
+                rendered += 1
+                print(f"  {name}: {why}, would render")
+            else:
+                if any(p["effects"] for p in l["parts"]):
+                    print(f"  warning: {name} has effects/crop in the timeline; they are not applied")
+                frames = render(l, assets, tmp, cache, out)
+                rendered += 1
+                print(f"  {name}: {why}, {frames} frames, {out.stat().st_size / 1024:.0f} KB")
+            manifest[name] = dict(recipe=rec, frames=frames)
+            if not args.dry_run:  # save as we go so an interrupted run keeps its progress
+                manifest_path.write_text(json.dumps({**old, **manifest}, indent=1))
             a = assets[l["parts"][0]["ref"]]
-            size = (outdir / name).stat().st_size
-            print(f"  {name}: {frames} frames, {size / 1024:.0f} KB")
+            size = out.stat().st_size if out.is_file() else 0
             figures.append(FIGURE.format(
                 src=html.escape(f"loops/{name}"), w=a["w"] // 2 or 352, h=a["h"] // 2 or 264,
                 time=", ".join(f"{t:.2f}" for t in srcs), kind=l["kind"], frames=frames,
                 size=f"{size / 1024:.0f} KB"))
+    stale = sorted(p.name for p in outdir.glob("*.mp4") if p.name not in manifest)
+    if stale:
+        print(f"no longer in the timeline (left in place): {', '.join(stale)}")
+    print(f"{rendered} {'to render' if args.dry_run else 'rendered'}, {kept} unchanged")
+    if args.dry_run:
+        return
+    manifest_path.write_text(json.dumps(manifest, indent=1))
     page = PAGE.format(title=html.escape(args.fcpxml.name), figures="\n".join(figures))
     (args.out / "index.html").write_text(page)
     print(f"{len(loops)} loops -> {outdir}, {args.out / 'index.html'}")
