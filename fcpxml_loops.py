@@ -284,6 +284,12 @@ Promise.all(vids.map(v => new Promise(res => {{
 </html>
 """
 
+def mmss(t):
+    """Seconds -> MM:SS.cc (e.g. 60.4 -> 01:00.40)."""
+    cs = round(t * 100)
+    return f"{cs // 6000:02d}:{cs // 100 % 60:02d}.{cs % 100:02d}"
+
+
 FIGURE = """<figure>
   <video src="{src}" width="{w}" height="{h}" muted loop playsinline preload="auto"></video>
   <figcaption><b>{time}</b> · {kind} · {frames} frames · {size}</figcaption>
@@ -361,7 +367,7 @@ def main():
             size = out.stat().st_size if out.is_file() else 0
             figures.append(FIGURE.format(
                 src=html.escape(f"loops/{name}"), w=a["w"] // 2 or 352, h=a["h"] // 2 or 264,
-                time=", ".join(f"{t:.2f}" for t in srcs), kind=l["kind"], frames=frames,
+                time=", ".join(mmss(t) for t in srcs), kind=l["kind"], frames=frames,
                 size=f"{size / 1024:.0f} KB"))
     stale = sorted(p.name for p in outdir.glob("*.mp4") if p.name not in manifest)
     if stale:
