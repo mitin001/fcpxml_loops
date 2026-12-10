@@ -65,24 +65,32 @@ def crop_filter(k, w, h):
 
     crop-rect/trim-rect edges are in percent of the frame height (FCP's spatial
     unit), e.g. right="24.8106" on a 528-high frame = 131px.
-    Crop mode: the remaining rectangle is scaled back to fill the frame, as FCP
-    does (non-uniformly if its aspect ratio differs from the frame's).
+    Crop mode: the remaining rectangle is scaled up evenly to fill the frame,
+    as FCP does. If its aspect ratio differs from the frame's, FCP keeps the
+    frame's and trims the excess equally from both sides of the long axis.
     Trim mode: the cut edges become black; the picture stays where it was."""
     mode = k.get("mode")
     rect = k.find({"crop": "crop-rect", "trim": "trim-rect"}.get(mode, "-"))
     if rect is None or not w or not h:
         return None
-    l, t, r, b = (round(float(rect.get(s, 0)) * h / 100)
-                  for s in ("left", "top", "right", "bottom"))
+    l, t, r, b = (float(rect.get(s, 0)) * h / 100 for s in ("left", "top", "right", "bottom"))
     cw, ch = w - l - r, h - t - b
     if cw <= 0 or ch <= 0:
         return None
     if (l, t, r, b) == (0, 0, 0, 0):
         return "null"
-    cut = f"crop={cw}:{ch}:{l}:{t}"
-    if mode == "crop":
-        return f"{cut},scale={w}:{h}:flags=lanczos,setsar=1"
-    return f"{cut},pad={w}:{h}:{l}:{t}:black"
+    if mode == "trim":
+        l, t, cw, ch = round(l), round(t), round(cw), round(ch)
+        return f"crop={cw}:{ch}:{l}:{t}:exact=1,pad={w}:{h}:{l}:{t}:black"
+    s = max(w / cw, h / ch)  # even scale that fills the frame
+    vw, vh = w / s, h / s    # source area that ends up on screen
+    x, y = l + (cw - vw) / 2, t + (ch - vh) / 2
+    vw, vh, x, y = round(vw), round(vh), round(x), round(y)
+    return (f"format=gbrp,crop={vw}:{vh}:{x}:{y}:exact=1,"
+            f"scale={w}:{h}:flags={CROP_SCALER},setsar=1")
+
+
+CROP_SCALER = "lanczos"
 
 
 def find_media(src_url, fcpxml):
